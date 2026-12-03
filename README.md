@@ -12,12 +12,7 @@
 > hardware notes, the changes and install steps. APKs are on the [Releases](../../releases) page.
 >
 > The notes below are from the fork this is based on ([lotech/xcertplay](https://github.com/lotech/xcertplay)).
-
-> [!IMPORTANT]
-> **Moved.** From 5 Nov 2026 this fork lives in the Binnacle repository as
-> [`carplay/`](https://github.com/lotech/binnacle/tree/main/carplay), with its full history, and is
-> released there with Binnacle as `BinnacleCarPlay.apk`. This `binnacle` branch is frozen at
-> 2fd7385 and no longer updated.
+> lotech's own work has since moved to [lotech/binnacle](https://github.com/lotech/binnacle/tree/main/carplay).
 
 > [!NOTE]
 > **This is a fork of [shilapi/xcertplay](https://github.com/shilapi/xcertplay)**, maintained for
