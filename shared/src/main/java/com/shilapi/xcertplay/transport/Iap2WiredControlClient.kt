@@ -120,6 +120,7 @@ class Iap2WiredControlClient(
                         // LIVI sends its wired answer on every availability notification; do not gate it on
                         // the phone's advertised availability boolean.
                         sendDuringControl(carPlayStartSession(endpoint))
+                        NcmInboundGate.open()
                         stage = Iap2WiredControlStage.CARPLAY_START_SENT
                         carPlayStartSessions++
                         onProgress("iap2 tx=0x4301 carplay-start-session")

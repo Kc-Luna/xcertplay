@@ -315,6 +315,8 @@ class CarPlayController(
                     }
                 }
             }
+            airPlayActiveForAttempt = true
+            autoReplugsWithoutSuccess = 0
             debugLog(
                 "AirPlay session active controller=${session.controllerId ?: "unknown"} " +
                     "peer=${session.host}",
@@ -1516,7 +1518,43 @@ class CarPlayController(
         )
     }
 
+    // Auto re-plug watchdog: if a wired attempt hasn't produced an AirPlay session within
+    // STALL_REPLUG_MILLIS, re-plug the iPhone in software instead of making the driver do it.
+    @Volatile private var wiredAttemptToken = 0L
+    @Volatile private var airPlayActiveForAttempt = false
+
+    @Volatile private var autoReplugsWithoutSuccess = 0
+
+    private fun armStallReplugWatchdog() {
+        val token = ++wiredAttemptToken
+        airPlayActiveForAttempt = false
+        // Quick first retry; back off if the phone keeps needing attention (locked, prompts).
+        val delay = when (autoReplugsWithoutSuccess) {
+            0 -> STALL_REPLUG_MILLIS
+            1, 2 -> 20_000L
+            else -> 45_000L
+        }
+        mainHandler.postDelayed({
+            if (!closed && token == wiredAttemptToken && !airPlayActiveForAttempt) {
+                autoReplugsWithoutSuccess++
+                debugLog("wired attempt stalled ${delay / 1000}s; auto re-plugging iPhone")
+                Thread { com.shilapi.xcertplay.root.LocalRootShell.softReplugIphone() }.start()
+            }
+        }, delay)
+    }
+
+    /** Pauses the stall watchdog while the user answers the iPhone's Trust prompt. */
+    private fun <T> withStallWatchdogPaused(block: () -> T): T {
+        wiredAttemptToken++
+        try {
+            return block()
+        } finally {
+            armStallReplugWatchdog()
+        }
+    }
+
     private fun openDataPaths(device: UsbDevice) {
+        armStallReplugWatchdog()
         phase = Phase.DATAPATHS
         debugLog("wired opening iPhone USB data paths")
         onStatus(CarPlayStatus.SelectingConfiguration)
@@ -1566,7 +1604,7 @@ class CarPlayController(
             onStatus(CarPlayStatus.Pairing)
             val pairingClient = LockdownPairingClient(mux)
             val savedPairRecord = loadPairRecord()
-            var pairRecord = savedPairRecord ?: pairNewRecord(pairingClient)
+            var pairRecord = savedPairRecord ?: withStallWatchdogPaused { pairNewRecord(pairingClient) }
             debugLog(
                 if (savedPairRecord != null) {
                     "wired using saved Lockdown pair record"
@@ -1582,7 +1620,7 @@ class CarPlayController(
                 if (!isInvalidPairRecord(error)) throw error
                 debugLog("saved Lockdown pair record rejected; pairing again")
                 clearPairRecord()
-                pairRecord = pairNewRecord(pairingClient)
+                pairRecord = withStallWatchdogPaused { pairNewRecord(pairingClient) }
                 carKitClient.open(pairRecord, config.label)
             }
             debugLog("wired com.apple.carkit.service stream opened")
@@ -1730,6 +1768,15 @@ class CarPlayController(
                     "deviceClass=${bluetoothClass?.deviceClass?.toString(16) ?: "unknown"}",
             )
             bluetoothClass?.deviceClass == BluetoothClass.Device.PHONE_SMART
+        }.ifEmpty {
+            // Some head-unit Bluetooth stacks report every bonded device as uncategorized (0x1f00).
+            // Fall back to bonded devices whose name looks like an iPhone, then to all bonded devices.
+            val iphones = bonded.filter { it.name?.contains("iPhone", ignoreCase = true) == true }
+            Log.i(
+                IphoneCarPlayConfiguration.TAG,
+                "wireless Bluetooth no PHONE_SMART class; falling back to name match count=${iphones.size}",
+            )
+            iphones.ifEmpty { bonded.toList() }
         }
         if (smartPhones.isEmpty()) {
             throw IOException("No bonded PHONE_SMART devices found; pair an iPhone and retry")
@@ -2151,6 +2198,7 @@ class CarPlayController(
         private const val WIFI_P2P_START_TIMEOUT_MILLIS = 20_000L
         private const val PAIR_TIMEOUT_MILLIS = 5 * 60_000L
         private const val VPN_CONNECT_TIMEOUT_MILLIS = 10_000L
+        private const val STALL_REPLUG_MILLIS = 12_000L
         private const val CONTROL_BRING_UP_TIMEOUT_MILLIS = 5 * 60_000L
         private const val PERMISSION_POLL_INTERVAL_MILLIS = 500L
         private const val PERMISSION_POLL_TIMEOUT_MILLIS = 120_000L

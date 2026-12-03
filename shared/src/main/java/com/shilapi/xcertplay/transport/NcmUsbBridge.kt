@@ -23,7 +23,10 @@ class NcmUsbBridge internal constructor(
     private val statusEndpoint: UsbEndpoint?,
     private val claimedInterfaces: List<UsbInterface>,
     descriptorHostMac: ByteArray?,
+    private val dataInterface: UsbInterface? = null,
+    private val dataIdleInterface: UsbInterface? = null,
 ) : Closeable {
+    @Volatile private var inboundSeen = false
     private val descriptorMac = descriptorHostMac?.copyOf()
     val hostMac: ByteArray? get() = descriptorMac?.copyOf()
     private val stateLock = Any()
@@ -38,6 +41,9 @@ class NcmUsbBridge internal constructor(
     private var buffered = ByteArray(0)
     private var bufferedSize = 0
     private val readBuffer = ByteArray(READ_CHUNK_BYTES)
+    // Don't poll the NCM interrupt status endpoint: the head unit's musb controller has no
+    // free interrupt hardware endpoint ("int hwep alloc failed" spam in dmesg), and the
+    // endless retries starve the USBMUX bulk-IN endpoint. Its notifications aren't needed.
     private val statusRunning = AtomicBoolean(statusEndpoint != null)
     private val statusThread = statusEndpoint?.let { endpoint ->
         Thread({ drainStatus(endpoint) }, "ncm-status-in").apply {
@@ -50,12 +56,18 @@ class NcmUsbBridge internal constructor(
     fun send(frame: ByteArray, timeoutMillis: Int) = synchronized(writeLock) {
         checkOpen()
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
+        // The phone NAKs NCM bulk-OUT until CarPlay starts; on this musb controller the timed-out
+        // write is aborted on a shared hardware endpoint and corrupts a concurrent USBMUX packet
+        // (iPhone: "detected duplicate packet"). Drop outbound frames until CarPlay is started.
+        if (!NcmInboundGate.isOpen()) return@synchronized
         val sequence = synchronized(stateLock) {
             checkOpenLocked()
             this.sequence.also { this.sequence = (this.sequence + 1) and 0xffff }
         }
         val block = Ntb16Codec.build(frame, sequence)
-        val transferred = connection.bulkTransfer(outEndpoint, block, block.size, timeoutMillis)
+        val transferred = synchronized(UsbOutLock) {
+            connection.bulkTransfer(outEndpoint, block, block.size, timeoutMillis)
+        }
         // Before StartCarPlaySession the phone keeps the NCM data path NAKed. Android reports the
         // resulting timeout as -1; it is not a detach and later packets must be allowed to retry.
         if (transferred <= 0) {
@@ -125,22 +137,75 @@ class NcmUsbBridge internal constructor(
 
     private fun drainStatus(endpoint: UsbEndpoint) {
         val buffer = ByteArray(endpoint.maxPacketSize.coerceAtLeast(64))
-        var loggedFirst = false
-        while (statusRunning.get()) {
-            val transferred = try {
-                connection.bulkTransfer(endpoint, buffer, buffer.size, STATUS_READ_TIMEOUT_MILLIS)
-            } catch (_: RuntimeException) {
-                return
-            }
-            if (transferred <= 0) continue
-            if (!loggedFirst) {
-                loggedFirst = true
+        // The iPhone sends NETWORK_CONNECTION + SPEED_CHANGE notifications and won't pass NCM data
+        // until the "connected" one is consumed. Sometimes the first one says *disconnected* and the
+        // real "connected" only arrives when CarPlay starts; if nobody reads it, video never comes up.
+        // Polling this interrupt endpoint forever starves the musb controller ("int hwep alloc
+        // failed"), so read in short bounded phases only.
+        var linkUp = false
+        fun readPhase(windowMillis: Long, stopWhenUp: Boolean) {
+            val deadline = System.currentTimeMillis() + windowMillis
+            var received = 0
+            while (statusRunning.get() && System.currentTimeMillis() < deadline) {
+                if (stopWhenUp && linkUp && received > 0) return
+                if (!stopWhenUp && received >= 2) return
+                val transferred = try {
+                    connection.bulkTransfer(endpoint, buffer, buffer.size, STATUS_POLL_MILLIS)
+                } catch (_: RuntimeException) {
+                    return
+                }
+                if (transferred <= 0) continue
+                received++
+                if (transferred >= 4 && (buffer[1].toInt() and 0xff) == NOTIFY_NETWORK_CONNECTION) {
+                    linkUp = (buffer[2].toInt() and 0xff) != 0
+                }
                 Log.i(
                     IphoneCarPlayConfiguration.TAG,
-                    "ncm status notification bytes=$transferred data=${buffer.copyOf(transferred).hex(32)}",
+                    "ncm status notification bytes=$transferred data=${buffer.copyOf(transferred).hex(32)} linkUp=$linkUp",
                 )
             }
         }
+
+        // Phase 1: startup notifications (normally "connected" + speed).
+        readPhase(3_000L, stopWhenUp = false)
+        if (!statusRunning.get()) return
+
+        // Phase 2: wait for CarPlay to start, then catch the late "connected" if it is pending.
+        while (statusRunning.get() && !NcmInboundGate.isOpen()) Thread.sleep(20L)
+        if (!statusRunning.get()) return
+        val gateOpenedAt = System.currentTimeMillis()
+        if (!linkUp) {
+            Log.i(IphoneCarPlayConfiguration.TAG, "ncm link reported down; listening for link-up")
+            readPhase(4_000L, stopWhenUp = true)
+        }
+
+        // Phase 3 (backup): if no data has flowed shortly after start, restart only the NCM data
+        // interface (alt 0 -> alt 1) instead of re-plugging the whole phone.
+        repeat(2) { attempt ->
+            val waitUntil = gateOpenedAt + KICK_AFTER_MILLIS * (attempt + 1)
+            while (statusRunning.get() && !inboundSeen && System.currentTimeMillis() < waitUntil) {
+                Thread.sleep(50L)
+            }
+            if (!statusRunning.get() || inboundSeen) return
+            kickDataInterface(attempt + 1)
+            readPhase(1_500L, stopWhenUp = true)
+        }
+    }
+
+    private fun kickDataInterface(attempt: Int) {
+        val data = dataInterface ?: return
+        val idle = dataIdleInterface
+        val ok = try {
+            synchronized(UsbOutLock) {
+                val down = idle?.let { connection.setInterface(it) } ?: true
+                Thread.sleep(30L)
+                val up = connection.setInterface(data)
+                down && up
+            }
+        } catch (_: RuntimeException) {
+            false
+        }
+        Log.i(IphoneCarPlayConfiguration.TAG, "ncm kick #$attempt (no inbound yet) idleAlt=${idle != null} ok=$ok")
     }
 
     private fun ByteArray.hex(limit: Int): String =
@@ -195,14 +260,22 @@ class NcmUsbBridge internal constructor(
 
     private fun readChunk(timeoutMillis: Long): Int? {
         checkOpen()
+        // On this head unit's musb controller a pending NCM bulk-IN read starves the USBMUX
+        // bulk-IN endpoint, stalling iAP2 identification. Hold NCM reads until iAP2 has sent
+        // CarPlayStartSession (or 20 s have passed as a safety net).
+        if (!NcmInboundGate.isOpen()) {
+            Thread.sleep(minOf(timeoutMillis, 20L).coerceAtLeast(1L))
+            return null
+        }
         val transferred = try {
-            connection.bulkTransfer(inEndpoint, readBuffer, readBuffer.size, timeoutMillis.toInt())
+            connection.bulkTransfer(inEndpoint, readBuffer, readBuffer.size, 0)
         } catch (error: RuntimeException) {
             throw failSession("NCM read failed", error)
         }
         // Android reports both an ordinary bulk-IN timeout and a NAK as a negative result. Keep
         // polling: USBMUX owns authoritative detach/failure detection for the same phone.
         if (transferred <= 0) return null
+        inboundSeen = true
         return transferred
     }
 
@@ -236,6 +309,9 @@ class NcmUsbBridge internal constructor(
         private const val READ_CHUNK_BYTES = 32 * 1024
         private const val USB_PACKET_SIZE = 512
         private const val STATUS_READ_TIMEOUT_MILLIS = 1_000
+        private const val STATUS_POLL_MILLIS = 250
+        private const val KICK_AFTER_MILLIS = 2_000L
+        private const val NOTIFY_NETWORK_CONNECTION = 0x00
         private const val MAX_QUEUED_FRAMES = 256
         private const val MAX_QUEUED_BYTES = 1 shl 20
         private const val NANOS_PER_MILLISECOND = 1_000_000L
@@ -300,6 +376,8 @@ class NcmUsbBridge internal constructor(
                     function.statusIn,
                     claimed,
                     descriptorHostMac,
+                    function.data,
+                    function.dataIdle,
                 )
             } catch (error: Throwable) {
                 for (usbInterface in claimed.asReversed()) {
@@ -369,4 +447,22 @@ class NcmUsbBridge internal constructor(
         private const val USB_ENGLISH_US = 0x0409
         private const val USB_CONTROL_TIMEOUT_MILLIS = 1_000
     }
+}
+
+
+/** Process-wide switch that keeps NCM bulk-IN reads idle until CarPlay is started over iAP2. */
+object NcmInboundGate {
+    @Volatile private var open = false
+    @Volatile private var closedAtMillis = 0L
+    fun close() {
+        open = false
+        closedAtMillis = System.currentTimeMillis()
+        android.util.Log.i(IphoneCarPlayConfiguration.TAG, "ncm traffic held until CarPlay starts")
+    }
+    fun open() {
+        if (!open) android.util.Log.i(IphoneCarPlayConfiguration.TAG, "ncm traffic enabled")
+        open = true
+    }
+    // 20 s safety net so a missed start signal can't block AirPlay forever.
+    fun isOpen(): Boolean = open || System.currentTimeMillis() - closedAtMillis > 20_000L
 }

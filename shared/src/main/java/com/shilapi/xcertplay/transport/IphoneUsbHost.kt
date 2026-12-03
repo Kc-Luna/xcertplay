@@ -262,6 +262,22 @@ class IphoneUsbHost(
                 throw IphoneUsbException.DeviceUnavailable("Android could not claim USBMUX interface 1")
             }
             claimedInterface = usbMux
+            // The head unit kernel's ipheth driver binds the iPhone's tethering interface
+            // (class ff/fd) in this configuration and keeps a bulk-IN URB pending forever.
+            // On musb that competes with the USBMUX IN endpoint and can starve its replies,
+            // so claim it (force = detach the kernel driver) and leave it idle.
+            for (index in 0 until configuration.interfaceCount) {
+                val candidate = configuration.getInterface(index)
+                if (candidate.id == usbMux.id || candidate.alternateSetting != 0) continue
+                if (candidate.interfaceClass == 0xff && candidate.interfaceSubclass == 0xfd) {
+                    val ok = connection.claimInterface(candidate, true)
+                    Log.i(
+                        IphoneCarPlayConfiguration.TAG,
+                        "detached kernel tethering driver iface=${candidate.id} ok=$ok",
+                    )
+                }
+            }
+            NcmInboundGate.close()
             return Iap2UsbSession(connection, endpoints.first, endpoints.second)
         } catch (error: Throwable) {
             if (claimedInterface != null) connection.releaseInterface(claimedInterface)
@@ -339,7 +355,9 @@ class Iap2UsbSession internal constructor(
         checkOpen()
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
         if (data.isEmpty()) return@synchronized
-        val transferred = connection.bulkTransfer(outEndpoint, data, data.size, timeoutMillis)
+        val transferred = synchronized(UsbOutLock) {
+            connection.bulkTransfer(outEndpoint, data, data.size, timeoutMillis)
+        }
         if (transferred != data.size) {
             throw IphoneUsbException.DeviceUnavailable(
                 "USBMUX write transferred $transferred of ${data.size} bytes",
@@ -347,29 +365,40 @@ class Iap2UsbSession internal constructor(
         }
     }
 
-    /** Returns null only when no completed USB request arrives before [timeoutMillis]. */
+    private var queuedRead: UsbRequest? = null
+    private var queuedBuffer: ByteBuffer? = null
+
+    /**
+     * Returns null only when no completed USB request arrives before [timeoutMillis].
+     *
+     * The bulk-IN request stays queued across timeouts instead of being cancelled and re-queued:
+     * on some head-unit USB controllers (musb) every cancel aborts a DMA transfer, and doing that
+     * once a second eventually wedges the endpoint so the iPhone's replies never arrive.
+     */
     fun read(timeoutMillis: Long): ByteArray? = synchronized(readLock) {
         checkOpen()
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
-        val request = UsbRequest()
-        var initialized = false
         try {
-            if (!request.initialize(connection, inEndpoint)) {
-                throw IphoneUsbException.DeviceUnavailable("Android could not initialize USBMUX read request")
-            }
-            initialized = true
-            synchronized(stateLock) {
-                checkOpenLocked()
-                pendingRead = request
-            }
-            val buffer = ByteBuffer.allocateDirect(USBMUX_READ_CHUNK_BYTES)
-            if (!request.queue(buffer)) {
-                throw IphoneUsbException.DeviceUnavailable("Android could not queue USBMUX read request")
+            val request = queuedRead ?: UsbRequest().also { fresh ->
+                if (!fresh.initialize(connection, inEndpoint)) {
+                    fresh.close()
+                    throw IphoneUsbException.DeviceUnavailable("Android could not initialize USBMUX read request")
+                }
+                val buffer = ByteBuffer.allocateDirect(USBMUX_READ_CHUNK_BYTES)
+                if (!fresh.queue(buffer)) {
+                    fresh.close()
+                    throw IphoneUsbException.DeviceUnavailable("Android could not queue USBMUX read request")
+                }
+                queuedRead = fresh
+                queuedBuffer = buffer
+                synchronized(stateLock) {
+                    checkOpenLocked()
+                    pendingRead = fresh
+                }
             }
             val completed = try {
                 connection.requestWait(timeoutMillis)
             } catch (_: TimeoutException) {
-                drainCancelledRead(request)
                 return@synchronized null
             }
             if (completed == null) {
@@ -378,6 +407,13 @@ class Iap2UsbSession internal constructor(
             if (completed !== request) {
                 throw failSession("Android completed an unexpected USB request")
             }
+            val buffer = queuedBuffer!!
+            queuedRead = null
+            queuedBuffer = null
+            synchronized(stateLock) {
+                if (pendingRead === request) pendingRead = null
+            }
+            request.close()
             return@synchronized ByteArray(buffer.position()).also {
                 buffer.flip()
                 buffer.get(it)
@@ -386,12 +422,6 @@ class Iap2UsbSession internal constructor(
             throw error
         } catch (error: RuntimeException) {
             throw failSession("USBMUX read failed", error)
-        } finally {
-            synchronized(stateLock) {
-                if (pendingRead === request) pendingRead = null
-            }
-            if (initialized) request.cancel()
-            request.close()
         }
     }
 
@@ -449,3 +479,10 @@ sealed class IphoneUsbException(message: String, cause: Throwable? = null) : IOE
     class TimedOut(message: String, cause: Throwable? = null) : IphoneUsbException(message, cause)
     class Protocol(message: String) : IphoneUsbException(message)
 }
+
+
+/**
+ * Serializes bulk-OUT transfers across the USBMUX and NCM endpoints. The head unit's musb host
+ * shares hardware endpoints, and overlapping OUT transfers to different endpoints can drop one.
+ */
+object UsbOutLock

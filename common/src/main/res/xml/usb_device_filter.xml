@@ -2,4 +2,7 @@
 <resources>
     <!-- CH341 USB\VID_1A86&PID_5512&REV_0304 -->
     <usb-device vendor-id="6790" product-id="21778" />
+    <!-- Apple (0x05ac): lets Android remember xcertplay as the default app for the iPhone,
+         so the USB access prompt can be approved once with "Use by default". -->
+    <usb-device vendor-id="1452" />
 </resources>

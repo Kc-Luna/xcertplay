@@ -600,7 +600,49 @@ class CarPlayHostActivity : ComponentActivity() {
         }
     }
 
+    private var hostVisible = false
+    private var lastPausedAtMillis = 0L
+
+    override fun onPause() {
+        lastPausedAtMillis = SystemClock.elapsedRealtime()
+        super.onPause()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        hostVisible = true
+    }
+
+    /**
+     * A launcher/steering-wheel launch while this screen is already showing acts as a toggle back
+     * to the home screen. USB attach intents and launches from the background are unaffected.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // "Showing" means CarPlay was the screen in front just now: either still focused, or
+        // paused only for this very launch. A launcher overlay can cover the app without
+        // stopping it, so onStart/onStop alone can't tell.
+        val showing = hasWindowFocus() ||
+            (SystemClock.elapsedRealtime() - lastPausedAtMillis < 500 && hostVisible)
+        if (intent.action == Intent.ACTION_MAIN && showing) {
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_MAIN)
+                        .addCategory(Intent.CATEGORY_HOME)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (_: ActivityNotFoundException) {
+                moveTaskToBack(true)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Boot-time head-unit fixes through the local root adbd, before the MFi chip is opened.
+        Thread { com.shilapi.xcertplay.root.LocalRootShell.prepareHeadUnit() }.apply {
+            start()
+            join(2500)
+        }
         super.onCreate(savedInstanceState)
         IconVectors.preload(applicationContext.resources, HOME_SCREEN_ICONS)
         session.init(this)
@@ -885,6 +927,7 @@ class CarPlayHostActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        hostVisible = false
         stopMicrophoneGainTest()
         // The controller, USB/iAP2 link, and VPN attachment intentionally outlive the UI.
         super.onStop()

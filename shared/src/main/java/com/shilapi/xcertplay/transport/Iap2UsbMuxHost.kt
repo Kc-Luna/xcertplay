@@ -123,8 +123,15 @@ class Iap2UsbMuxHost private constructor(
                 throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
             }
             val remainingMillis = (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND
-            reply = takeFrame(remainingMillis)
-                ?: throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
+            // This head unit's USB controller occasionally drops a bulk-OUT packet, and a lost
+            // version request leaves the phone silent forever. Re-send it every second.
+            val frame = takeFrame(minOf(remainingMillis, VERSION_RETRY_MILLIS))
+            if (frame == null) {
+                Log.w("xcertplay-usb", "usbmux no version reply yet; re-sending version request")
+                pipe.write(version, HANDSHAKE_TIMEOUT_MILLIS.toInt())
+                continue
+            }
+            reply = frame
             if (
                 reply.protocol == PROTOCOL_VERSION &&
                 reply.length == VERSION_MESSAGE_BYTES &&
@@ -144,6 +151,15 @@ class Iap2UsbMuxHost private constructor(
             Log.i("xcertplay-usb", "discarding stale usbmux TCP frame before version reply")
         }
         Log.i("xcertplay-usb", "usbmux version accepted: ${reply.word8}")
+        // Some iPhones pad the version reply's USB transfer (e.g. 24 bytes for a 20-byte reply).
+        // Those trailing bytes are not a frame; keeping them shifts every later header by the
+        // padding size ("Invalid USBMUX frame length 6"). Drop a sub-header leftover here.
+        synchronized(stateLock) {
+            if (receiveBuffer.isNotEmpty() && receiveBuffer.size < MUX_HEADER_BYTES) {
+                Log.i("xcertplay-usb", "usbmux dropping ${receiveBuffer.size} padding bytes after version reply")
+                receiveBuffer = ByteArray(0)
+            }
+        }
         sendFrame(PROTOCOL_SETUP, byteArrayOf(SETUP_VALUE.toByte()))
         readerThread = Thread(::readerLoop, "iap2-usbmux-reader").apply {
             isDaemon = true
@@ -160,6 +176,12 @@ class Iap2UsbMuxHost private constructor(
                 if (receiveBuffer.size >= MUX_HEADER_BYTES) {
                     val length = readU32(receiveBuffer, 4)
                     if (length < MUX_HEADER_BYTES || length > MAX_FRAME_BYTES) {
+                        Log.w(
+                            "xcertplay-usb",
+                            "usbmux BAD frame buffered=${receiveBuffer.size} hex=" +
+                                receiveBuffer.copyOfRange(0, minOf(receiveBuffer.size, 96))
+                                    .joinToString("") { "%02x".format(it.toInt() and 0xff) },
+                        )
                         throw IphoneUsbException.Protocol("Invalid USBMUX frame length $length")
                     }
                     if (receiveBuffer.size >= length) {
@@ -175,6 +197,17 @@ class Iap2UsbMuxHost private constructor(
                         nextMuxAcknowledgement = readU16(receiveBuffer, 12)
                         val payload = receiveBuffer.copyOfRange(MUX_HEADER_BYTES, length)
                         receiveBuffer = receiveBuffer.copyOfRange(length, receiveBuffer.size)
+                        // Some head units / iPhones deliver each USBMUX frame in its own bulk
+                        // transfer followed by a few stray padding bytes. A leftover shorter than a
+                        // header can't be a frame, and the next transfer starts a fresh one, so
+                        // drop it instead of letting it shift every later header.
+                        if (receiveBuffer.isNotEmpty() && receiveBuffer.size < MUX_HEADER_BYTES) {
+                            Log.i(
+                                "xcertplay-usb",
+                                "usbmux dropping ${receiveBuffer.size} trailing bytes after frame",
+                            )
+                            receiveBuffer = ByteArray(0)
+                        }
                         return MuxFrame(protocol, length, word8, payload)
                     }
                 }
@@ -183,6 +216,12 @@ class Iap2UsbMuxHost private constructor(
             if (remainingNanos <= 0) return null
             val remainingMillis = (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND
             val bytes = pipe.read(remainingMillis) ?: continue
+            if (bytes.isNotEmpty()) Log.i(
+                "xcertplay-usb",
+                "usbmux raw read=${bytes.size} hex=" +
+                    bytes.copyOfRange(0, minOf(bytes.size, 48))
+                        .joinToString("") { "%02x".format(it.toInt() and 0xff) },
+            )
             synchronized(stateLock) {
                 receiveBuffer += bytes
             }
@@ -201,15 +240,58 @@ class Iap2UsbMuxHost private constructor(
         putU16(frame, 12, sequenceAndAcknowledgement.first)
         putU16(frame, 14, sequenceAndAcknowledgement.second)
         payload.copyInto(frame, MUX_HEADER_BYTES)
+        Log.i(
+            "xcertplay-usb",
+            "usbmux tx proto=$protocol length=${frame.size} seq=${sequenceAndAcknowledgement.first} " +
+                "ack=${sequenceAndAcknowledgement.second} hex=" +
+                frame.copyOfRange(0, minOf(frame.size, 48)).joinToString("") { "%02x".format(it.toInt() and 0xff) },
+        )
         try {
             pipe.write(frame, WRITE_TIMEOUT_MILLIS)
         } catch (error: IphoneUsbException) {
             fail(error)
             throw error
         }
+        sentHistory[sequenceAndAcknowledgement.first] = frame
+        if (sentHistory.size > SENT_HISTORY_LIMIT) {
+            sentHistory.remove(sentHistory.keys.first())
+        }
         synchronized(stateLock) {
             nextMuxSequence = (nextMuxSequence + 1) and 0xffff
         }
+    }
+
+    // Recent frames by USBMUX sequence. This head unit's musb controller occasionally drops a
+    // bulk-OUT packet; the iPhone then discards everything after it ("detected duplicate packet.
+    // Expected N received M"). Replaying N..latest in order resynchronizes the link.
+    private val sentHistory = LinkedHashMap<Int, ByteArray>()
+    private var lastReplayExpected = -1
+    private var lastReplayAtMillis = 0L
+
+    private fun replayFrom(expected: Int) = synchronized(writeLock) {
+        val now = System.currentTimeMillis()
+        if (expected == lastReplayExpected && now - lastReplayAtMillis < REPLAY_BACKOFF_MILLIS) return@synchronized
+        lastReplayExpected = expected
+        lastReplayAtMillis = now
+        val next = synchronized(stateLock) { nextMuxSequence }
+        if (!sentHistory.containsKey(expected)) {
+            Log.w("xcertplay-usb", "usbmux cannot replay seq=$expected (not in history)")
+            return@synchronized
+        }
+        var seq = expected
+        var count = 0
+        while (seq != next && count < SENT_HISTORY_LIMIT) {
+            val frame = sentHistory[seq] ?: break
+            try {
+                pipe.write(frame, WRITE_TIMEOUT_MILLIS)
+            } catch (error: IphoneUsbException) {
+                fail(error)
+                return@synchronized
+            }
+            seq = (seq + 1) and 0xffff
+            count++
+        }
+        Log.w("xcertplay-usb", "usbmux replayed $count frame(s) from seq=$expected")
     }
 
     private fun readerLoop() {
@@ -219,7 +301,15 @@ class Iap2UsbMuxHost private constructor(
                     if (closed) return
                 }
                 val frame = takeFrame(readTimeoutMillis) ?: continue
-                if (frame.protocol == PROTOCOL_TCP) dispatchTcp(frame.payload)
+                if (frame.protocol == PROTOCOL_TCP) {
+                    dispatchTcp(frame.payload)
+                } else {
+                    val text = String(frame.payload, Charsets.ISO_8859_1).filter { it in ' '..'~' }
+                    Log.w("xcertplay-usb", "usbmux non-TCP frame proto=${frame.protocol} text=$text")
+                    Regex("Expected (\\d+) received").find(text)?.groupValues?.get(1)?.toIntOrNull()?.let {
+                        replayFrom(it and 0xffff)
+                    }
+                }
             }
         } catch (error: IphoneUsbException) {
             fail(error)
@@ -284,6 +374,9 @@ class Iap2UsbMuxHost private constructor(
         private const val VERSION_MESSAGE_BYTES = 20
         private const val NANOS_PER_MILLISECOND = 1_000_000L
         private const val MUX_HEADER_BYTES = 16
+        private const val VERSION_RETRY_MILLIS = 1_000L
+        private const val SENT_HISTORY_LIMIT = 512
+        private const val REPLAY_BACKOFF_MILLIS = 300L
         private const val TCP_HEADER_BYTES = 20
         private const val TCP_WINDOW_FIELD = 512
         private const val MAX_FRAME_BYTES = 65_536
