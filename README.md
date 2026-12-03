@@ -7,7 +7,8 @@
 
 > [!TIP]
 > **Kc-Luna fork: `k706` branch.** Adds fixes for **wired CarPlay on UIS7862S head units**
-> (Jitu QF001 / Roco K706) with a `musb-hdrc` USB host: dropped bulk-OUT packets, NCM stalls
+> such as the **HIZPO 10.33" head unit for the 2013–2017 Honda Accord** (Jitu QF001 / Roco K706),
+> which has a `musb-hdrc` USB host: dropped bulk-OUT packets, NCM stalls
 > after StartSession, and stall auto-recovery. See **[README-K706.md](README-K706.md)** for the
 > hardware notes, the changes and install steps. APKs are on the [Releases](../../releases) page.
 >

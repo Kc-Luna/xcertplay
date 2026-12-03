@@ -1,4 +1,4 @@
-# xcertplay on the Jitu QF001 / Roco K706 (UIS7862S)
+# xcertplay on the HIZPO 10.33" Honda Accord head unit (Jitu QF001 / Roco K706, UIS7862S)
 
 This branch (`k706`) adds fixes that get **wired CarPlay** working reliably on a UIS7862S
 head unit whose USB host is a `musb-hdrc` controller. It's based on
@@ -14,10 +14,10 @@ steering-wheel button switches between CarPlay and the home screen.
 
 | | |
 |---|---|
-| Head unit | Jitu QF001 / Roco K706 |
+| Head unit | HIZPO 10.33" "Android Auto CarPlay for Honda Accord 2013-2017" ([AliExpress listing](https://www.aliexpress.us/item/3256806099629467.html)); board/firmware IDs Jitu QF001 / Roco K706 |
 | SoC | Unisoc UIS7862S |
 | OS | Android 10 userdebug (`ro.secure=0`, root adb on TCP port 9876) |
-| Car | 2013–2017 Honda Accord LX |
+| Car | 2013–2017 Honda Accord (9th gen) LX |
 | MFi auth chip | `/dev/i2c-0` |
 | Bluetooth | GOC module (car6866) |
 
