@@ -5,6 +5,14 @@
   <p>An Android head-unit CarPlay receiver. It supports connecting to the MFi chip through a CH341 I2C bridge or directly through the board's I2C controller, and supports both wired and wireless CarPlay connections.</p>
 </div>
 
+> [!TIP]
+> **Kc-Luna fork: `k706` branch.** Adds fixes for **wired CarPlay on UIS7862S head units**
+> (Jitu QF001 / Roco K706) with a `musb-hdrc` USB host: dropped bulk-OUT packets, NCM stalls
+> after StartSession, and stall auto-recovery. See **[README-K706.md](README-K706.md)** for the
+> hardware notes, the changes and install steps. APKs are on the [Releases](../../releases) page.
+>
+> The notes below are from the fork this is based on ([lotech/xcertplay](https://github.com/lotech/xcertplay)).
+
 > [!IMPORTANT]
 > **Moved.** From 5 Nov 2026 this fork lives in the Binnacle repository as
 > [`carplay/`](https://github.com/lotech/binnacle/tree/main/carplay), with its full history, and is
